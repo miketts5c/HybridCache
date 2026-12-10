@@ -1,0 +1,57 @@
+name: Build Portable Kernel Cache Manager
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSBuild & Visual Studio
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Install Windows Driver Kit (WDK) via NuGet
+        run: |
+          mkdir wdk_pkg
+          nuget install Microsoft.Windows.WDK.x64 -OutputDirectory wdk_pkg -ExcludeVersion
+
+      - name: Compile Kernel Driver (CacheDriver.sys)
+        shell: cmd
+        run: |
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          set WDK_INC=wdk_pkg\Microsoft.Windows.WDK.x64\build\native\inc
+          set WDK_LIB=wdk_pkg\Microsoft.Windows.WDK.x64\build\native\lib\win10\km\x64
+          mkdir build_sys
+          cl.exe /c /kernel /W3 /O2 /GS- /D_AMD64_ /D_KERNEL_MODE /I"%WDK_INC%\km" /I"%WDK_INC%\shared" /I"%WDK_INC%\wdf\kmdf\1.15" driver\driver.c /Fobuild_sys\driver.obj
+          link.exe /DRIVER /ENTRY:DriverEntry /SUBSYSTEM:NATIVE /INTEGRITYCHECK /NODEFAULTLIB /LIBPATH:"%WDK_LIB%" build_sys\driver.obj ntoskrnl.lib hal.lib wdfdriverentry.lib wdfldr.lib /OUT:app\CacheDriver.sys
+
+      - name: Generate Test Certificate & Sign Driver
+        shell: powershell
+        run: |
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=HybridCacheTestCert" -CertStoreLocation "Cert:\CurrentUser\My"
+          Export-Certificate -Cert $cert -FilePath "HybridCacheTest.cer"
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Select-Object -Last 1
+          & $signtool.FullName sign /v /s My /n "HybridCacheTestCert" /fd SHA256 app\CacheDriver.sys
+
+      - name: Configure & Build Portable UI (CacheManager.exe)
+        run: |
+          cmake -B build_app -A x64
+          cmake --build build_app --config Release
+
+      - name: Package Artifacts
+        run: |
+          mkdir release_bundle
+          copy build_app\Release\CacheManager.exe release_bundle\
+          copy HybridCacheTest.cer release_bundle\
+
+      - name: Upload Portable Build
+        uses: actions/upload-artifact@v4
+        with:
+          name: HybridCache-Portable-Win64
+          path: release_bundle/
